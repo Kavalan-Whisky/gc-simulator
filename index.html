@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>垃圾回收模擬器 GC Simulator｜Mark-Sweep・Copying・分代回收</title>
+<style>
+:root{--bg:#0f1420;--card:#1a2233;--ink:#e8edf7;--mut:#93a2bd;--acc:#5eead4;--warn:#fbbf24;--bad:#f87171;--ok:#4ade80;--line:#2b3852}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header{padding:20px 16px 4px;max-width:1080px;margin:auto}h1{font-size:1.5rem;margin:0 0 4px}.sub{color:var(--mut);font-size:.92rem}
+main{max-width:1080px;margin:auto;padding:12px 16px 32px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
+.card h2{font-size:1.05rem;margin:0 0 10px}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}
+button{background:#243252;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:9px 13px;font-size:.95rem;cursor:pointer;min-height:42px}
+button:active{transform:scale(.98)}button.primary{background:#0f766e;border-color:#14b8a6;font-weight:700}
+button.on{background:#155e75;border-color:var(--acc);color:#ccfbf1}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+label{font-size:.9rem;color:var(--mut)}select,input[type=range]{accent-color:var(--acc)}
+select{background:#111a2c;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px;min-height:40px}
+#heap{display:grid;grid-template-columns:repeat(auto-fill,minmax(34px,1fr));gap:4px}
+.cell{height:38px;border-radius:7px;background:#111a2c;border:1px dashed #33415e;display:flex;align-items:center;justify-content:center;font-size:.72rem;color:var(--mut);transition:background .25s,transform .25s;overflow:hidden}
+.cell.obj{border-style:solid;color:#0b1020;font-weight:700}
+.cell.young{outline:2px solid #38bdf8}.cell.old{outline:2px solid #f59e0b}
+.cell.marked{box-shadow:0 0 0 3px var(--ok) inset;transform:scale(1.06)}
+.cell.garbage{box-shadow:0 0 0 3px var(--bad) inset;opacity:.55}
+.cell.tospace{background:#13251f}
+.legend{font-size:.82rem;color:var(--mut);display:flex;gap:14px;flex-wrap:wrap}
+.sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin-right:4px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
+.stat{background:#111a2c;border:1px solid var(--line);border-radius:10px;padding:10px}.stat b{display:block;font-size:1.25rem;color:var(--acc)}.stat span{font-size:.8rem;color:var(--mut)}
+table{width:100%;border-collapse:collapse;font-size:.88rem}th,td{padding:6px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:.75rem;border:1px solid var(--line)}
+.pill.root{background:#14532d}.pill.dead{background:#450a0a;color:#fca5a5}.pill.live{background:#052e2b;color:#5eead4}
+#log{background:#0b1020;border:1px solid var(--line);border-radius:10px;padding:10px;height:150px;overflow:auto;font-family:ui-monospace,monospace;font-size:.8rem;white-space:pre-wrap}
+svg{width:100%;height:auto;background:#111a2c;border:1px solid var(--line);border-radius:10px}
+footer{max-width:1080px;margin:auto;padding:0 16px 28px;color:var(--mut);font-size:.82rem}
+.note{color:var(--warn);font-size:.88rem}
+@media(min-width:760px){h1{font-size:1.9rem}.cols{display:grid;grid-template-columns:1fr 1fr;gap:14px}}
+</style>
+</head>
+<body>
+<header>
+<h1>🗑️ 垃圾回收模擬器</h1>
+<p class="sub">真實物件圖可達性分析：從 GC Roots 出發標記存活物件，回收不可達者。切換三種收集器，親手製造垃圾、循環引用與碎片。</p>
+</header>
+<main>
+<section class="card">
+<h2>收集器</h2>
+<div class="tabs" id="modeTabs">
+<button data-mode="marksweep" class="on">Mark-Sweep 標記清除</button>
+<button data-mode="copying">Copying 複製（半空間）</button>
+<button data-mode="generational">Generational 分代</button>
+</div>
+<p class="sub" id="modeDesc"></p>
+<div class="row">
+<label>Heap 大小 <b id="heapSizeVal">64</b> 格 <input type="range" id="heapSize" min="24" max="160" step="8" value="64"></label>
+<label>物件大小 <select id="objSize"><option>1</option><option selected>2</option><option>3</option><option>4</option><option>6</option></select> 格</label>
+<label>配置速率 <input type="range" id="rate" min="1" max="10" value="3"> <span id="rateVal">3</span>/秒</label>
+</div>
+<div class="row">
+<button class="primary" id="allocBtn">＋ 配置物件（掛在 Root）</button>
+<button id="allocOrphanBtn">＋ 配置無根物件（立即成垃圾）</button>
+<button id="autoBtn">▶ 自動配置</button>
+<button class="primary" id="gcBtn">♻️ 執行 GC</button>
+<button id="minorBtn" hidden>Minor GC（只收年輕代）</button>
+<button id="resetBtn">↺ 重置</button>
+</div>
+<p class="note" id="msg" role="status"></p>
+</section>
+
+<section class="card">
+<h2>Heap 記憶體佈局</h2>
+<div id="heap" aria-label="heap cells"></div>
+<div class="legend" style="margin-top:8px">
+<span><span class="sw" style="background:#111a2c;border:1px dashed #33415e"></span>空閒</span>
+<span><span class="sw" style="background:#5eead4"></span>物件（顏色＝身分）</span>
+<span>藍框＝年輕代／From-space</span><span>橘框＝老年代</span>
+<span>綠內框＝已標記存活</span><span>紅內框＝待回收垃圾</span>
+</div>
+<p class="sub" id="freeList"></p>
+</section>
+
+<div class="cols">
+<section class="card">
+<h2>物件與引用</h2>
+<div class="row">
+<label>從 <select id="refFrom"></select></label>
+<label>指向 <select id="refTo"></select></label>
+<button id="addRefBtn">建立引用 →</button>
+<button id="dropRefBtn">移除引用 ✕</button>
+</div>
+<div style="overflow:auto"><table><thead><tr><th>物件</th><th>大小</th><th>位置</th><th>代/年齡</th><th>狀態</th><th>操作</th></tr></thead><tbody id="objRows"></tbody></table></div>
+</section>
+<section class="card">
+<h2>引用圖（Roots → 物件）</h2>
+<svg id="graph" viewBox="0 0 520 300" role="img" aria-label="reference graph"></svg>
+<p class="sub">灰色虛線圈＝不可達（垃圾），即使彼此循環引用也救不回來——這正是追蹤式 GC 勝過引用計數之處。</p>
+</section>
+</div>
+
+<section class="card">
+<h2>統計</h2>
+<div class="stats">
+<div class="stat"><b id="stUsed">0</b><span>已用 / 總格數</span></div>
+<div class="stat"><b id="stLive">0</b><span>存活物件</span></div>
+<div class="stat"><b id="stGarbage">0</b><span>垃圾物件（不可達）</span></div>
+<div class="stat"><b id="stFrag">0%</b><span>外部碎片率</span></div>
+<div class="stat"><b id="stGc">0</b><span>GC 次數</span></div>
+<div class="stat"><b id="stReclaimed">0</b><span>累計回收格數</span></div>
+<div class="stat"><b id="stPause">0 ms</b><span>上次暫停（模擬）</span></div>
+<div class="stat"><b id="stPromoted">0</b><span>累計晉升老年代</span></div>
+</div>
+</section>
+
+<section class="card">
+<h2>事件紀錄</h2>
+<div id="log"></div>
+</section>
+
+<section class="card">
+<h2>怎麼玩 / 原理</h2>
+<ul>
+<li><b>Mark-Sweep</b>：標記階段從 Roots 做圖遍歷（BFS），清除階段把未標記物件還給 free list（first-fit 配置）。久了會產生外部碎片：總空閒夠、卻找不到連續空間。</li>
+<li><b>Copying</b>：Heap 切成兩個半空間，只在 From-space 配置；GC 時把存活物件複製壓實到 To-space 並留下 forwarding pointer，兩空間互換。零碎片，但可用空間減半。</li>
+<li><b>Generational</b>：新物件進年輕代；Minor GC 只掃年輕代，熬過門檻次數（age ≥ 2）者晉升老年代；老年代滿或手動 Full GC 才全掃。老→年輕的引用由 <b>write barrier</b> 記錄在 card table，Minor GC 掃描髒卡片當額外根——試著讓老物件指向新物件再跑 Minor GC。</li>
+<li>試試：配置 A、B 互相引用，再把兩者 Root 都拿掉 → 循環垃圾仍被回收。</li>
+</ul>
+</section>
+</main>
+<footer>免責聲明：本頁為教育用途的簡化模擬。簡化之處：以「格」為單位而非真實位元組、暫停時間為依掃描量估算的模擬值、單執行緒 stop-the-world（無並發/增量標記、無 SATB/三色標記細節）、無 finalizer/弱引用/物件頭與對齊、free list 為 first-fit 且不做合併以外的整理。真實 JVM/V8 等收集器（G1、ZGC、Orinoco）遠比此複雜。非營利、僅供學習。</footer>
+<script>
+"use strict";
+/* ============ Core GC simulation (pure logic, testable) ============ */
+var COLORS=["#5eead4","#fbbf24","#f472b6","#93c5fd","#a3e635","#fca5a5","#c4b5fd","#fdba74","#67e8f9","#fde68a"];
+function createGC(opts){
+  opts=opts||{};
+  var S={
+    mode:opts.mode||"marksweep",
+    heapSize:opts.heapSize||64,
+    promoteAge:opts.promoteAge!=null?opts.promoteAge:2,
+    objects:new Map(), roots:new Set(), nextId:1,
+    cells:[], // cell -> object id or null
+    allocPtr:0, fromStart:0, // copying: active semispace start
+    youngSize:0, cardTable:new Set(), // dirty old-object ids (write barrier)
+    stats:{gcCount:0,minorCount:0,majorCount:0,reclaimedCells:0,lastPauseMs:0,totalPauseMs:0,promoted:0,allocations:0,failedAllocs:0,forwarded:0}
+  };
+  function layout(){
+    S.cells=new Array(S.heapSize).fill(null);
+    S.youngSize=Math.floor(S.heapSize/3);
+    S.fromStart=0; S.allocPtr=0;
+  }
+  layout();
+  function regionOf(addr){ // generational: [0,youngSize)=young else old
+    return addr<S.youngSize?"young":"old";
+  }
+  function freeBlocks(lo,hi){
+    var blocks=[],i=lo;
+    while(i<hi){ if(S.cells[i]==null){var j=i;while(j<hi&&S.cells[j]==null)j++;blocks.push({start:i,size:j-i});i=j;}else i++; }
+    return blocks;
+  }
+  function firstFit(size,lo,hi){
+    var b=freeBlocks(lo,hi);
+    for(var k=0;k<b.length;k++) if(b[k].size>=size) return b[k].start;
+    return -1;
+  }
+  function place(obj,addr){
+    obj.addr=addr;
+    for(var i=0;i<obj.size;i++) S.cells[addr+i]=obj.id;
+  }
+  function unplace(obj){
+    if(obj.addr>=0) for(var i=0;i<obj.size;i++) if(S.cells[obj.addr+i]===obj.id) S.cells[obj.addr+i]=null;
+    obj.addr=-1;
+  }
+  function reachable(extraRoots){
+    var seen=new Set(),queue=[];
+    S.roots.forEach(function(id){ if(S.objects.has(id)&&!seen.has(id)){seen.add(id);queue.push(id);} });
+    (extraRoots||[]).forEach(function(id){ if(S.objects.has(id)&&!seen.has(id)){seen.add(id);queue.push(id);} });
+    while(queue.length){
+      var cur=S.objects.get(queue.shift());
+      cur.refs.forEach(function(r){ if(S.objects.has(r)&&!seen.has(r)){seen.add(r);queue.push(r);} });
+    }
+    return seen;
+  }
+  function markOrder(extraRoots){ // BFS order for animation
+    var seen=new Set(),queue=[],order=[];
+    function seed(id){ if(S.objects.has(id)&&!seen.has(id)){seen.add(id);queue.push(id);} }
+    S.roots.forEach(seed); (extraRoots||[]).forEach(seed);
+    while(queue.length){ var id=queue.shift(); order.push(id);
+      S.objects.get(id).refs.forEach(seed); }
+    return order;
+  }
+  function fragmentation(){
+    var lo=0,hi=S.heapSize;
+    if(S.mode==="copying"){lo=S.fromStart;hi=S.fromStart+Math.floor(S.heapSize/2);}
+    var blocks=freeBlocks(lo,hi),total=0,largest=0;
+    blocks.forEach(function(b){total+=b.size;largest=Math.max(largest,b.size);});
+    if(total===0) return 0;
+    return 1-largest/total;
+  }
+  function usedCells(){ var n=0; S.cells.forEach(function(c){if(c!=null)n++;}); return n; }
+  function pauseFor(scanned,reclaimed){ return Math.round((scanned*0.35+reclaimed*0.12)*10)/10; }
+
+  function allocate(size,options){
+    options=options||{};
+    size=Math.max(1,Math.floor(size)||1);
+    var addr=-1,triedGC=false;
+    function attempt(){
+      if(S.mode==="copying"){
+        var half=Math.floor(S.heapSize/2),end=S.fromStart+half;
+        if(S.allocPtr+size<=end){addr=S.allocPtr;S.allocPtr+=size;return true;}
+        return false;
+      }
+      if(S.mode==="generational"){
+        addr=firstFit(size,0,S.youngSize);
+        if(addr>=0)return true;
+        return false;
+      }
+      addr=firstFit(size,0,S.heapSize);
+      return addr>=0;
+    }
+    if(!attempt()){
+      triedGC=true;
+      if(S.mode==="generational") minorGC(); else collect();
+      if(!attempt()){
+        // generational: try promoting pressure -> full GC then retry young, else old
+        if(S.mode==="generational"){ collect(); if(!attempt()){ addr=firstFit(size,S.youngSize,S.heapSize); } }
+        if(addr<0 && S.mode!=="copying"){ S.stats.failedAllocs++; return null; }
+        if(S.mode==="copying" && addr<0){ S.stats.failedAllocs++; return null; }
+      }
+    }
+    var obj={id:S.nextId++,size:size,addr:-1,refs:new Set(),age:0,
+      gen:S.mode==="generational"?(addr<S.youngSize?"young":"old"):"young",
+      marked:false,forwardedTo:null,label:options.label||null};
+    S.objects.set(obj.id,obj); place(obj,addr);
+    S.stats.allocations++;
+    if(options.root!==false) S.roots.add(obj.id);
+    return obj;
+  }
+  function addRef(fromId,toId){
+    var f=S.objects.get(fromId),t=S.objects.get(toId);
+    if(!f||!t) return false;
+    f.refs.add(toId);
+    // Write barrier: old -> young reference dirties the card.
+    if(S.mode==="generational"&&f.gen==="old"&&t.gen==="young") S.cardTable.add(fromId);
+    return true;
+  }
+  function dropRef(fromId,toId){
+    var f=S.objects.get(fromId); if(!f) return false;
+    return f.refs.delete(toId);
+  }
+  function addRoot(id){ if(S.objects.has(id)){S.roots.add(id);return true;} return false; }
+  function dropRoot(id){ return S.roots.delete(id); }
+
+  function sweepDead(live,filterGen){
+    var reclaimed=0,dead=[];
+    Array.from(S.objects.values()).forEach(function(o){
+      if(filterGen&&o.gen!==filterGen) return;
+      if(!live.has(o.id)){ reclaimed+=o.size; dead.push(o.id); unplace(o); S.objects.delete(o.id); S.roots.delete(o.id); S.cardTable.delete(o.id); }
+    });
+    // prune dangling refs
+    S.objects.forEach(function(o){ Array.from(o.refs).forEach(function(r){ if(!S.objects.has(r)) o.refs.delete(r); }); });
+    return {reclaimed:reclaimed,dead:dead};
+  }
+  function collect(){ // full GC for current mode
+    if(S.mode==="copying") return copyingGC();
+    var order=markOrder(),live=new Set(order);
+    var scanned=S.objects.size;
+    var res=sweepDead(live,null);
+    if(S.mode==="generational"){ S.cardTable.clear(); S.stats.majorCount++; }
+    var pause=pauseFor(scanned,res.reclaimed);
+    S.stats.gcCount++;S.stats.reclaimedCells+=res.reclaimed;S.stats.lastPauseMs=pause;S.stats.totalPauseMs+=pause;
+    return {type:S.mode==="generational"?"major":"marksweep",marked:order,swept:res.dead,reclaimed:res.reclaimed,pauseMs:pause,fragmentation:fragmentation()};
+  }
+  function copyingGC(){
+    var half=Math.floor(S.heapSize/2);
+    var toStart=S.fromStart===0?half:0;
+    var order=markOrder(),live=new Set(order);
+    var scanned=S.objects.size,reclaimed=0,dead=[];
+    Array.from(S.objects.values()).forEach(function(o){ if(!live.has(o.id)){reclaimed+=o.size;dead.push(o.id);} });
+    // clear to-space, copy live in BFS order, leave forwarding pointers
+    for(var i=toStart;i<toStart+half;i++) S.cells[i]=null;
+    var ptr=toStart,forwarding={};
+    order.forEach(function(id){
+      var o=S.objects.get(id);
+      var oldAddr=o.addr;
+      for(var j=0;j<o.size;j++) if(S.cells[oldAddr+j]===id) S.cells[oldAddr+j]=null;
+      o.forwardedTo=ptr; forwarding[id]={from:oldAddr,to:ptr};
+      place(o,ptr); ptr+=o.size; S.stats.forwarded++;
+    });
+    dead.forEach(function(id){ var o=S.objects.get(id); unplace(o); S.objects.delete(id); S.roots.delete(id); });
+    S.objects.forEach(function(o){ Array.from(o.refs).forEach(function(r){ if(!S.objects.has(r)) o.refs.delete(r); }); });
+    // wipe from-space entirely
+    for(var k=S.fromStart;k<S.fromStart+half;k++) S.cells[k]=null;
+    S.fromStart=toStart; S.allocPtr=ptr;
+    var pause=pauseFor(scanned,reclaimed);
+    S.stats.gcCount++;S.stats.reclaimedCells+=reclaimed;S.stats.lastPauseMs=pause;S.stats.totalPauseMs+=pause;
+    return {type:"copying",marked:order,swept:dead,reclaimed:reclaimed,pauseMs:pause,fragmentation:fragmentation(),forwarding:forwarding};
+  }
+  function minorGC(){
+    // Roots for minor GC: real roots (young part) + dirty cards (old->young refs)
+    var cardRoots=[];
+    S.cardTable.forEach(function(oldId){
+      var o=S.objects.get(oldId);
+      if(o) o.refs.forEach(function(r){ var t=S.objects.get(r); if(t&&t.gen==="young") cardRoots.push(r); });
+    });
+    var order=markOrder(cardRoots),live=new Set(order);
+    var scanned=0; S.objects.forEach(function(o){ if(o.gen==="young") scanned++; });
+    // Age survivors; promote those reaching threshold (or if young space pressure)
+    var promoted=[];
+    order.forEach(function(id){
+      var o=S.objects.get(id);
+      if(o.gen==="young"){
+        o.age++;
+        if(o.age>=S.promoteAge){
+          var addr=firstFit(o.size,S.youngSize,S.heapSize);
+          if(addr>=0){ unplace(o); place(o,addr); o.gen="old"; promoted.push(id); S.stats.promoted++; }
+        }
+      }
+    });
+    var res=sweepDead(live,"young");
+    // Compact young survivors to front of young space (copying-style within young gen)
+    var youngLive=Array.from(S.objects.values()).filter(function(o){return o.gen==="young";}).sort(function(a,b){return a.addr-b.addr;});
+    youngLive.forEach(unplace);
+    var ptr=0; youngLive.forEach(function(o){ place(o,ptr); ptr+=o.size; });
+    S.cardTable.clear();
+    // re-dirty cards for remaining old->young refs
+    S.objects.forEach(function(o){ if(o.gen==="old") o.refs.forEach(function(r){ var t=S.objects.get(r); if(t&&t.gen==="young") S.cardTable.add(o.id); }); });
+    var pause=pauseFor(scanned,res.reclaimed);
+    S.stats.gcCount++;S.stats.minorCount++;S.stats.reclaimedCells+=res.reclaimed;S.stats.lastPauseMs=pause;S.stats.totalPauseMs+=pause;
+    return {type:"minor",marked:order,swept:res.dead,reclaimed:res.reclaimed,pauseMs:pause,promoted:promoted,cardRoots:cardRoots,fragmentation:fragmentation()};
+  }
+  function setMode(mode,heapSize){
+    S.mode=mode; if(heapSize)S.heapSize=heapSize;
+    S.objects.clear();S.roots.clear();S.cardTable.clear();S.nextId=1;
+    S.stats={gcCount:0,minorCount:0,majorCount:0,reclaimedCells:0,lastPauseMs:0,totalPauseMs:0,promoted:0,allocations:0,failedAllocs:0,forwarded:0};
+    layout();
+  }
+  function snapshot(){
+    var live=reachable();
+    return {mode:S.mode,heapSize:S.heapSize,used:usedCells(),liveCount:live.size,
+      garbageCount:S.objects.size-live.size,fragmentation:fragmentation(),
+      freeBlocks:freeBlocks(0,S.heapSize),dirtyCards:Array.from(S.cardTable),
+      objects:Array.from(S.objects.values()).map(function(o){return{id:o.id,size:o.size,addr:o.addr,gen:o.gen,age:o.age,refs:Array.from(o.refs),root:S.roots.has(o.id),live:live.has(o.id),forwardedTo:o.forwardedTo};}),
+      roots:Array.from(S.roots),stats:Object.assign({},S.stats)};
+  }
+  return {state:S,allocate:allocate,addRef:addRef,dropRef:dropRef,addRoot:addRoot,dropRoot:dropRoot,
+    collect:collect,minorGC:minorGC,reachable:reachable,markOrder:markOrder,
+    fragmentation:fragmentation,freeBlocks:freeBlocks,usedCells:usedCells,setMode:setMode,snapshot:snapshot};
+}
+/* ============ UI ============ */
+var gc=createGC({mode:"marksweep",heapSize:64});
+var DESCS={marksweep:"標記：從 Roots 遍歷物件圖；清除：未標記物件的空間回到 free list（first-fit）。碎片會逐漸累積。",
+copying:"Heap 分成 From / To 兩個半空間。GC 把存活物件複製壓實到 To-space（留下 forwarding pointer），再互換。可用空間減半、零碎片。",
+generational:"新物件在年輕代（前 1/3）；Minor GC 只收年輕代，age≥2 晉升老年代；write barrier 以 card table 記錄老→年輕引用。Full GC 全掃。"};
+var $=function(id){return document.getElementById(id);};
+var autoTimer=null,animating=false;
+function log(m){var el=$("log");el.textContent+=m+"\n";el.scrollTop=el.scrollHeight;}
+function msg(m){$("msg").textContent=m||"";}
+function color(id){return COLORS[(id-1)%COLORS.length];}
+function render(markedSet,garbageSet){
+  var snap=gc.snapshot(),S=gc.state;
+  $("modeDesc").textContent=DESCS[S.mode];
+  $("minorBtn").hidden=S.mode!=="generational";
+  var heap=$("heap");heap.innerHTML="";
+  for(var i=0;i<S.heapSize;i++){
+    var d=document.createElement("div");d.className="cell";
+    var id=S.cells[i];
+    if(S.mode==="copying"){var half=Math.floor(S.heapSize/2);var inFrom=i>=S.fromStart&&i<S.fromStart+half;if(!inFrom)d.classList.add("tospace");}
+    if(S.mode==="generational"&&i>=S.youngSize)d.style.background="#1c1710";
+    if(id!=null){var o=S.objects.get(id);d.classList.add("obj");d.style.background=color(id);
+      if(S.mode==="generational")d.classList.add(o.gen);
+      if(o.addr===i)d.textContent="#"+id;
+      if(markedSet&&markedSet.has(id))d.classList.add("marked");
+      if(garbageSet&&garbageSet.has(id))d.classList.add("garbage");
+      d.title="物件 #"+id+" 大小 "+o.size+" @"+o.addr;
+    } else d.textContent="·";
+    heap.appendChild(d);
+  }
+  var fb=snap.freeBlocks.map(function(b){return "["+b.start+"+"+b.size+"]";}).join(" ");
+  $("freeList").textContent=(S.mode==="copying"?"From-space 起點 @"+S.fromStart+"，配置指標 @"+S.allocPtr+"；":"Free list：")+(S.mode==="copying"?"":(fb||"（無空閒）"))+(S.mode==="generational"?"　|　年輕代 0–"+(S.youngSize-1)+"、老年代 "+S.youngSize+"–"+(S.heapSize-1)+"　|　髒卡片（write barrier）：" +(snap.dirtyCards.length?snap.dirtyCards.map(function(x){return "#"+x;}).join(","):"無"):"");
+  // object table
+  var rows=$("objRows");rows.innerHTML="";
+  snap.objects.forEach(function(o){
+    var tr=document.createElement("tr");
+    tr.innerHTML="<td><span class='sw' style='background:"+color(o.id)+"'></span>#"+o.id+(o.refs.length?" → "+o.refs.map(function(r){return "#"+r;}).join(","):"")+"</td><td>"+o.size+"</td><td>@"+o.addr+"</td><td>"+(S.mode==="generational"?(o.gen==="young"?"年輕":"老")+" / age "+o.age:"—")+"</td><td>"+(o.root?"<span class='pill root'>ROOT</span> ":"")+(o.live?"<span class='pill live'>存活</span>":"<span class='pill dead'>垃圾</span>")+"</td>";
+    var td=document.createElement("td");
+    var b=document.createElement("button");b.textContent=o.root?"移除 Root":"設為 Root";
+    b.onclick=(function(id,root){return function(){root?gc.dropRoot(id):gc.addRoot(id);log((root?"移除":"新增")+" Root #"+id);render();};})(o.id,o.root);
+    td.appendChild(b);tr.appendChild(td);rows.appendChild(tr);
+  });
+  if(!snap.objects.length)rows.innerHTML="<tr><td colspan='6'>尚無物件，點「配置物件」開始。</td></tr>";
+  ["refFrom","refTo"].forEach(function(sel){
+    var el=$(sel),cur=el.value;el.innerHTML="";
+    snap.objects.forEach(function(o){var op=document.createElement("option");op.value=o.id;op.textContent="#"+o.id;el.appendChild(op);});
+    if(cur)el.value=cur;
+  });
+  drawGraph(snap);
+  $("stUsed").textContent=snap.used+" / "+snap.heapSize;
+  $("stLive").textContent=snap.liveCount;$("stGarbage").textContent=snap.garbageCount;
+  $("stFrag").textContent=Math.round(snap.fragmentation*100)+"%";
+  $("stGc").textContent=snap.stats.gcCount;$("stReclaimed").textContent=snap.stats.reclaimedCells;
+  $("stPause").textContent=snap.stats.lastPauseMs+" ms";$("stPromoted").textContent=snap.stats.promoted;
+}
+function drawGraph(snap){
+  var svg=$("graph"),objs=snap.objects,W=520,H=300;
+  var pos={};objs.forEach(function(o,i){var a=(i/Math.max(1,objs.length))*Math.PI*2-Math.PI/2;
+    pos[o.id]={x:W/2+Math.cos(a)*Math.min(200,60+objs.length*14),y:H/2+Math.sin(a)*105};});
+  var s="<defs><marker id='ar' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='6' markerHeight='6' orient='auto-start-reverse'><path d='M0,0L10,5L0,10z' fill='#93a2bd'/></marker></defs>";
+  s+="<circle cx='46' cy='34' r='20' fill='#14532d' stroke='#4ade80'/><text x='46' y='39' text-anchor='middle' fill='#fff' font-size='11'>Roots</text>";
+  objs.forEach(function(o){
+    if(o.root)s+="<line x1='62' y1='44' x2='"+pos[o.id].x+"' y2='"+pos[o.id].y+"' stroke='#4ade80' stroke-width='1.5' marker-end='url(#ar)'/>";
+    o.refs.forEach(function(r){if(pos[r])s+="<line x1='"+pos[o.id].x+"' y1='"+pos[o.id].y+"' x2='"+pos[r].x+"' y2='"+pos[r].y+"' stroke='#93a2bd' stroke-width='1.5' marker-end='url(#ar)'/>";});
+  });
+  objs.forEach(function(o){
+    s+="<circle cx='"+pos[o.id].x+"' cy='"+pos[o.id].y+"' r='17' fill='"+color(o.id)+"' stroke='"+(o.live?"#4ade80":"#f87171")+"' stroke-width='2.5' "+(o.live?"":"stroke-dasharray='4 3' opacity='0.55'")+"/>";
+    s+="<text x='"+pos[o.id].x+"' y='"+(pos[o.id].y+4)+"' text-anchor='middle' font-size='11' font-weight='700' fill='#0b1020'>#"+o.id+"</text>";
+  });
+  if(!objs.length)s+="<text x='260' y='150' text-anchor='middle' fill='#93a2bd'>尚無物件</text>";
+  svg.innerHTML=s;
+}
+function doAlloc(rooted){
+  var size=parseInt($("objSize").value,10);
+  var o=gc.allocate(size,{root:rooted});
+  if(!o){msg("⚠️ OutOfMemory：GC 後仍無連續空間（碎片或存活物件太多）。試著移除 Root 再 GC，或加大 Heap。");log("配置失敗 OOM size="+size);}
+  else{msg("");log("配置 #"+o.id+" size="+size+" @"+o.addr+(rooted?"（Root）":"（無根→垃圾）"));}
+  render();
+}
+function animateGC(minor){
+  if(animating)return;animating=true;
+  var order=gc.markOrder(),marked=new Set(),i=0;
+  log("— "+(minor?"Minor GC":"GC")+" 開始：標記階段（BFS from Roots）—");
+  function step(){
+    if(i<order.length){marked.add(order[i]);log("  mark #"+order[i]);render(marked,null);i++;setTimeout(step,180);}
+    else{
+      var snap=gc.snapshot();
+      var garbage=new Set(snap.objects.filter(function(o){return !marked.has(o.id)&&( !minor||o.gen==="young");}).map(function(o){return o.id;}));
+      render(marked,garbage);
+      setTimeout(function(){
+        var r=minor?gc.minorGC():gc.collect();
+        log((minor?"Minor":"Full")+" GC 完成：標記 "+r.marked.length+"、回收 "+r.swept.length+" 個物件 / "+r.reclaimed+" 格，暫停(模擬) "+r.pauseMs+" ms，碎片 "+Math.round(r.fragmentation*100)+"%"+(r.promoted&&r.promoted.length?"，晉升 "+r.promoted.map(function(x){return "#"+x;}).join(","):"")+(r.cardRoots&&r.cardRoots.length?"，card table 額外根 "+r.cardRoots.map(function(x){return "#"+x;}).join(","):""));
+        animating=false;render();
+      },450);
+    }
+  }
+  step();
+}
+$("allocBtn").onclick=function(){doAlloc(true);};
+$("allocOrphanBtn").onclick=function(){doAlloc(false);};
+$("gcBtn").onclick=function(){animateGC(false);};
+$("minorBtn").onclick=function(){animateGC(true);};
+$("resetBtn").onclick=function(){gc.setMode(gc.state.mode,parseInt($("heapSize").value,10));log("已重置");msg("");render();};
+$("addRefBtn").onclick=function(){var f=+$("refFrom").value,t=+$("refTo").value;
+  if(gc.addRef(f,t)){log("引用 #"+f+" → #"+t+(gc.state.cardTable.has(f)?"（write barrier：卡片 #"+f+" 變髒）":""));}render();};
+$("dropRefBtn").onclick=function(){var f=+$("refFrom").value,t=+$("refTo").value;
+  if(gc.dropRef(f,t))log("移除引用 #"+f+" → #"+t);render();};
+$("heapSize").oninput=function(){$("heapSizeVal").textContent=this.value;};
+$("heapSize").onchange=function(){gc.setMode(gc.state.mode,parseInt(this.value,10));log("Heap 大小改為 "+this.value+" 格並重置");render();};
+$("rate").oninput=function(){$("rateVal").textContent=this.value;if(autoTimer)startAuto();};
+function startAuto(){stopAuto();var per=parseInt($("rate").value,10);
+  autoTimer=setInterval(function(){var o=gc.allocate(1+Math.floor(Math.random()*4),{root:Math.random()<0.7});
+    if(o&&Math.random()<0.4){var ids=Array.from(gc.state.objects.keys());gc.addRef(o.id,ids[Math.floor(Math.random()*ids.length)]);}
+    if(Math.random()<0.25){var roots=Array.from(gc.state.roots);if(roots.length)gc.dropRoot(roots[Math.floor(Math.random()*roots.length)]);}
+    render();},1000/per);
+  $("autoBtn").textContent="⏸ 停止自動配置";}
+function stopAuto(){if(autoTimer)clearInterval(autoTimer);autoTimer=null;$("autoBtn").textContent="▶ 自動配置";}
+$("autoBtn").onclick=function(){autoTimer?stopAuto():startAuto();};
+document.querySelectorAll("#modeTabs button").forEach(function(b){
+  b.onclick=function(){document.querySelectorAll("#modeTabs button").forEach(function(x){x.classList.remove("on");});
+    b.classList.add("on");stopAuto();gc.setMode(b.dataset.mode,parseInt($("heapSize").value,10));
+    log("切換收集器："+b.textContent);seed();render();};
+});
+function seed(){
+  var a=gc.allocate(3),b=gc.allocate(2),c=gc.allocate(2),d=gc.allocate(4,{root:false}),e=gc.allocate(2,{root:false});
+  if(a&&b)gc.addRef(a.id,b.id); if(b&&c)gc.addRef(b.id,c.id);
+  if(d&&e){gc.addRef(d.id,e.id);gc.addRef(e.id,d.id);}
+  log("範例：#"+(a&&a.id)+"→#"+(b&&b.id)+"→#"+(c&&c.id)+" 存活鏈；#"+(d&&d.id)+"↔#"+(e&&e.id)+" 循環垃圾。按 GC 看回收。");
+}
+seed();render();
+window.__app={createGC:createGC,gc:gc,render:render};
+</script>
+</body>
+</html>
